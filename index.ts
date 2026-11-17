@@ -587,10 +587,20 @@ export const base32crockford: BytesCoder = /* @__PURE__ */ freeze(() =>
 
 // Built-in base64 conversion https://caniuse.com/mdn-javascript_builtins_uint8array_frombase64
 // Require both directions before taking the native fast path, so base64/base64url don't mix native and JS behavior.
-// prettier-ignore
-const hasBase64Builtin: boolean = /* @__PURE__ */ (() =>
-  typeof (Uint8Array as any).from([]).toBase64 === 'function' &&
-  typeof (Uint8Array as any).fromBase64 === 'function')();
+const hasBase64Builtin: boolean = /* @__PURE__ */ (() => {
+  if (
+    typeof (Uint8Array as any).from([]).toBase64 !== 'function' ||
+    typeof (Uint8Array as any).fromBase64 !== 'function'
+  )
+    return false;
+  // Affected JSC versions accept incomplete chunks even in strict mode (#42).
+  try {
+    (Uint8Array as any).fromBase64('a==', { lastChunkHandling: 'strict' });
+    return false;
+  } catch {
+    return true;
+  }
+})();
 
 // Native `Uint8Array.fromBase64()` accepts these ASCII whitespace chars.
 // Reject them first so the native base64 path still follows RFC 4648 §3.3.

@@ -1,6 +1,6 @@
 import * as random from '@paulmillr/jsbt/random.js';
 import { it } from '@paulmillr/jsbt/test.js';
-import { deepStrictEqual as eql } from 'node:assert';
+import { deepStrictEqual as eql, throws } from 'node:assert';
 import { __TESTS, base64, base64url, hex, type BytesCoder } from '../index.ts';
 
 type Outcome = { ok: true; value: Uint8Array } | { ok: false };
@@ -81,5 +81,16 @@ differential(
   hasBase64Builtin
 );
 differential('hex', hex, __TESTS.hexFallback, stringInput(hexChar), hasHexBuiltin);
+
+it('base64 rejects incomplete chunks on affected JSC versions (#42)', () => {
+  for (const coder of [base64, base64url]) {
+    for (const input of ['====', 'aQ=', 'aQ===', 'aaaa====', 'a', 'a===', 'a==', 'aaaaa', 'aa=='])
+      throws(() => coder.decode(input));
+    eql(coder.decode(''), new Uint8Array());
+    eql(coder.decode('aQ=='), Uint8Array.of(105));
+  }
+  eql(base64.decode('+/8='), Uint8Array.of(251, 255));
+  eql(base64url.decode('-_8='), Uint8Array.of(251, 255));
+});
 
 it.runWhen(import.meta.url);
