@@ -725,11 +725,15 @@ const RADIX_BASE_N_MAX_LENGTH = 65536;
 const BASE_N_MAX_BYTES = 2048;
 const BASE_N_MAX_CHARS = 4096;
 
-const radixBaseN = (BASE: number, GROUP: number): Coder<Uint8Array, Uint8Array> => ({
+// Byte <-> baseN digit link: encode accepts any bytes, decode always allocates its output.
+interface RadixCoder extends Coder<Uint8Array, Uint8Array> {
+  decode(digits: Uint8Array): Uint8Array<ArrayBuffer>;
+}
+const radixBaseN = (BASE: number, GROUP: number): RadixCoder => ({
   encode: (bytes: Uint8Array) => {
     abytes(bytes);
     const blen = bytes.length;
-    if (blen === 0) return new Uint8Array(0) as Uint8Array;
+    if (blen === 0) return new Uint8Array(0);
     if (blen >= RADIX_BASE_N_MAX_LENGTH) throw new Error('invalid length');
     // Leading zero bytes map 1:1 to leading zero digits (at most blen-1 explicit zeros;
     // an all-zero value still contributes one digit below).
@@ -777,12 +781,12 @@ const radixBaseN = (BASE: number, GROUP: number): Coder<Uint8Array, Uint8Array> 
       }
     }
     for (let v = groups[top]!; j >= zeros; v = Math.floor(v / BASE)) res[j--] = v % BASE;
-    return res as Uint8Array;
+    return res;
   },
   decode: (digits: Uint8Array) => {
     abytes(digits);
     const dlen = digits.length;
-    if (dlen === 0) return new Uint8Array(0) as Uint8Array;
+    if (dlen === 0) return new Uint8Array(0);
     if (dlen >= RADIX_BASE_N_MAX_LENGTH) throw new Error('invalid length');
     let zeros = 0;
     while (zeros < dlen - 1 && digits[zeros] === 0) zeros++;
@@ -823,11 +827,11 @@ const radixBaseN = (BASE: number, GROUP: number): Coder<Uint8Array, Uint8Array> 
       res[j--] = limb & 0xff;
       if (j >= zeros) res[j--] = limb >> 8;
     }
-    return res as Uint8Array;
+    return res;
   },
 });
 
-const genBaseN = (radix: Coder<Uint8Array, Uint8Array>, abc: string): BytesCoder => {
+const genBaseN = (radix: RadixCoder, abc: string): BytesCoder => {
   const letters = alphabet(abc);
   return {
     encode(bytes: Uint8Array): string {
@@ -835,15 +839,15 @@ const genBaseN = (radix: Coder<Uint8Array, Uint8Array>, abc: string): BytesCoder
       if (bytes.length > BASE_N_MAX_BYTES) throw new Error('invalid length');
       return letters.encode(radix.encode(bytes));
     },
-    decode(str: string): Uint8Array {
+    decode(str: string): Uint8Array<ArrayBuffer> {
       astr('baseN.decode', str);
       if (str.length > BASE_N_MAX_CHARS) throw new Error('invalid length');
-      return radix.decode(letters.decode(str)) as Uint8Array;
+      return radix.decode(letters.decode(str));
     },
-  } as BytesCoder;
+  };
 };
 
-const radix58: Coder<Uint8Array, Uint8Array> = /* @__PURE__ */ radixBaseN(58, B58_GROUP);
+const radix58: RadixCoder = /* @__PURE__ */ radixBaseN(58, B58_GROUP);
 
 /**
  * base36: lowercase alphanumeric, big-endian positional (multibase `k` payload,
