@@ -157,7 +157,7 @@ function isBytes(a: unknown): a is Uint8Array {
   );
 }
 /** Asserts something is Uint8Array. */
-function abytes(b: TArg<Uint8Array | undefined>): void {
+function abytes(b: Uint8Array | undefined): void {
   if (!isBytes(b)) throw new TypeError('Uint8Array expected');
 }
 
@@ -230,7 +230,7 @@ const powers: number[] = /* @__PURE__ */ (() => {
 // Indexed copy loops instead of Array.from / Uint8Array.from: those go through the
 // iterator protocol on typed arrays, which is ~10x slower and would swamp the fast
 // links' gains on the conversion boundaries.
-function u8ToNumArr(u8: TArg<Uint8Array>, len: number = u8.length): number[] {
+function u8ToNumArr(u8: Uint8Array, len: number = u8.length): number[] {
   const res = new Array<number>(len);
   for (let i = 0; i < len; i++) res[i] = u8[i]!;
   return res;
@@ -267,7 +267,7 @@ const asciiDecoder: { decode: (codes: Uint8Array) => string } | undefined = /* @
 })();
 
 const B2S_CHUNK = 8192; // char codes per String.fromCharCode call, avoids arg-count limits
-function charcodesToString(codes: TArg<Uint8Array>): string {
+function charcodesToString(codes: Uint8Array): string {
   const len = codes.length;
   // Measured crossover: the TextDecoder's per-call setup dominates below ~12 chars,
   // where String.fromCharCode wins (bech32 checksums, base58xmr blocks).
@@ -283,12 +283,12 @@ function charcodesToString(codes: TArg<Uint8Array>): string {
  * Linear 8 <-> bits regrouping (radix2Slow semantics), with Uint8Array digits and
  * preallocated output.
  */
-function radix2(bits: number): TRet<Coder<Uint8Array, Uint8Array>> {
+function radix2(bits: number): Coder<Uint8Array, Uint8Array> {
   anumber(bits);
   if (bits <= 0 || bits > 8) throw new RangeError('radix2: bits should be in (0..8]');
   const mask = powers[bits]! - 1;
   return {
-    encode: (bytes: TArg<Uint8Array>) => {
+    encode: (bytes: Uint8Array) => {
       abytes(bytes);
       const len = bytes.length;
       // 8->bits with zero-bit padding of the last digit, like convertRadix2(padding=true)
@@ -319,9 +319,9 @@ function radix2(bits: number): TRet<Coder<Uint8Array, Uint8Array>> {
         }
       }
       if (pos > 0) res[j] = (carry << (bits - pos)) & mask;
-      return res as TRet<Uint8Array>;
+      return res as Uint8Array;
     },
-    decode: (digits: TArg<Uint8Array>) => {
+    decode: (digits: Uint8Array) => {
       // bits->8, strict canonical form, like convertRadix2(padding=false):
       // rejects leftover whole input words and non-zero pad bits.
       const len = digits.length;
@@ -340,7 +340,7 @@ function radix2(bits: number): TRet<Coder<Uint8Array, Uint8Array>> {
       carry = (carry << (8 - pos)) & 0xff;
       if (pos >= bits) throw new Error('Excess padding');
       if (carry > 0) throw new Error(`Non-zero padding: ${carry}`);
-      return res as TRet<Uint8Array>;
+      return res as Uint8Array;
     },
   };
 }
@@ -349,10 +349,7 @@ function radix2(bits: number): TRet<Coder<Uint8Array, Uint8Array>> {
  * Digit <-> letter mapping fused with string join (chain(alphabetSlow(letters), join(''))
  * semantics), via char-code lookup tables.
  */
-function alphabet(
-  letters: string,
-  aliases?: Record<string, string>
-): TRet<Coder<Uint8Array, string>> {
+function alphabet(letters: string, aliases?: Record<string, string>): Coder<Uint8Array, string> {
   const len = letters.length;
   // Larger indexes would wrap in the Int8Array reverse table and decode to wrong digits.
   if (len > 128) throw new Error('alphabet: max 128 letters');
@@ -377,7 +374,7 @@ function alphabet(
     }
   }
   return {
-    encode: (digits: TArg<Uint8Array>): string => {
+    encode: (digits: Uint8Array): string => {
       const codes = new Uint8Array(digits.length);
       for (let i = 0; i < digits.length; i++) {
         const d = digits[i]!;
@@ -390,7 +387,7 @@ function alphabet(
       }
       return charcodesToString(codes);
     },
-    decode: (input: string): TRet<Uint8Array> => {
+    decode: (input: string): Uint8Array => {
       // Uniform label: this is the decode entry link for nopad codecs, padding for padded
       // ones. Keeps "decode: string expected" identical across all built-in codecs
       // (released 2.x said "join.decode: string expected").
@@ -403,7 +400,7 @@ function alphabet(
         if (digit === -1) throw new Error(`Unknown letter "${input[i]}". Allowed: ${letters}`);
         digits[i] = digit;
       }
-      return digits as TRet<Uint8Array>;
+      return digits as Uint8Array;
     },
   };
 }
@@ -434,7 +431,7 @@ function padding(bits: number, chr = '='): Coder<string, string> {
 }
 
 type ArgumentTypes<F extends Function> = F extends (...args: infer A) => any ? A : never;
-type BytesFn = (data: TArg<Uint8Array>) => TRet<Uint8Array>;
+type BytesFn = (data: Uint8Array) => Uint8Array;
 function unsafeWrapper<T extends (...args: any) => any>(fn: T) {
   afn(fn);
   return function (...args: ArgumentTypes<T>): ReturnType<T> | void {
@@ -446,7 +443,7 @@ function unsafeWrapper<T extends (...args: any) => any>(fn: T) {
   };
 }
 
-function checksum(len: number, fn: TArg<BytesFn>): TRet<Coder<Uint8Array, Uint8Array>> {
+function checksum(len: number, fn: BytesFn): Coder<Uint8Array, Uint8Array> {
   anumber(len);
   // Reject degenerate zero-byte checksums up front so callers don't accidentally
   // build a no-op checksum stage.
@@ -456,7 +453,7 @@ function checksum(len: number, fn: TArg<BytesFn>): TRet<Coder<Uint8Array, Uint8A
   // Uses the first `len` bytes of fn(data) in both directions.
   // Current call sites rely on `len > 0` and checksum functions that return at least that many bytes.
   return {
-    encode(data: TArg<Uint8Array>) {
+    encode(data: Uint8Array) {
       abytes(data);
       const sum = _fn(data).slice(0, len);
       const res = new Uint8Array(data.length + len);
@@ -464,7 +461,7 @@ function checksum(len: number, fn: TArg<BytesFn>): TRet<Coder<Uint8Array, Uint8A
       res.set(sum, data.length);
       return res;
     },
-    decode(data: TArg<Uint8Array>) {
+    decode(data: Uint8Array) {
       abytes(data);
       const payload = data.slice(0, -len);
       const oldChecksum = data.slice(-len);
@@ -706,11 +703,11 @@ const RADIX_BASE_N_MAX_LENGTH = 65536;
 const BASE_N_MAX_BYTES = 2048;
 const BASE_N_MAX_CHARS = 4096;
 
-const radixBaseN = (BASE: number, GROUP: number): TRet<Coder<Uint8Array, Uint8Array>> => ({
-  encode: (bytes: TArg<Uint8Array>) => {
+const radixBaseN = (BASE: number, GROUP: number): Coder<Uint8Array, Uint8Array> => ({
+  encode: (bytes: Uint8Array) => {
     abytes(bytes);
     const blen = bytes.length;
-    if (blen === 0) return new Uint8Array(0) as TRet<Uint8Array>;
+    if (blen === 0) return new Uint8Array(0) as Uint8Array;
     if (blen >= RADIX_BASE_N_MAX_LENGTH) throw new Error('invalid length');
     // Leading zero bytes map 1:1 to leading zero digits (at most blen-1 explicit zeros;
     // an all-zero value still contributes one digit below).
@@ -758,12 +755,12 @@ const radixBaseN = (BASE: number, GROUP: number): TRet<Coder<Uint8Array, Uint8Ar
       }
     }
     for (let v = groups[top]!; j >= zeros; v = Math.floor(v / BASE)) res[j--] = v % BASE;
-    return res as TRet<Uint8Array>;
+    return res as Uint8Array;
   },
-  decode: (digits: TArg<Uint8Array>) => {
+  decode: (digits: Uint8Array) => {
     abytes(digits);
     const dlen = digits.length;
-    if (dlen === 0) return new Uint8Array(0) as TRet<Uint8Array>;
+    if (dlen === 0) return new Uint8Array(0) as Uint8Array;
     if (dlen >= RADIX_BASE_N_MAX_LENGTH) throw new Error('invalid length');
     let zeros = 0;
     while (zeros < dlen - 1 && digits[zeros] === 0) zeros++;
@@ -804,27 +801,27 @@ const radixBaseN = (BASE: number, GROUP: number): TRet<Coder<Uint8Array, Uint8Ar
       res[j--] = limb & 0xff;
       if (j >= zeros) res[j--] = limb >> 8;
     }
-    return res as TRet<Uint8Array>;
+    return res as Uint8Array;
   },
 });
 
-const genBaseN = (radix: TRet<Coder<Uint8Array, Uint8Array>>, abc: string): TRet<BytesCoder> => {
+const genBaseN = (radix: Coder<Uint8Array, Uint8Array>, abc: string): BytesCoder => {
   const letters = alphabet(abc);
   return {
-    encode(bytes: TArg<Uint8Array>): string {
+    encode(bytes: Uint8Array): string {
       abytes(bytes);
       if (bytes.length > BASE_N_MAX_BYTES) throw new Error('invalid length');
       return letters.encode(radix.encode(bytes));
     },
-    decode(str: string): TRet<Uint8Array> {
+    decode(str: string): Uint8Array {
       astr('baseN.decode', str);
       if (str.length > BASE_N_MAX_CHARS) throw new Error('invalid length');
-      return radix.decode(letters.decode(str)) as TRet<Uint8Array>;
+      return radix.decode(letters.decode(str)) as Uint8Array;
     },
-  } as TRet<BytesCoder>;
+  } as BytesCoder;
 };
 
-const radix58: TRet<Coder<Uint8Array, Uint8Array>> = /* @__PURE__ */ radixBaseN(58, B58_GROUP);
+const radix58: Coder<Uint8Array, Uint8Array> = /* @__PURE__ */ radixBaseN(58, B58_GROUP);
 
 /**
  * base36: lowercase alphanumeric, big-endian positional (multibase `k` payload,
@@ -897,7 +894,7 @@ const XMR_BLOCK_LEN = [0, 2, 3, 5, 6, 7, 9, 10, 11];
  * ```
  */
 export const base58xmr: BytesCoder = /* @__PURE__ */ freeze(() => ({
-  encode(data: TArg<Uint8Array>) {
+  encode(data: Uint8Array) {
     abytes(data);
     let res = '';
     for (let i = 0; i < data.length; i += 8) {
@@ -948,12 +945,12 @@ export const base58xmr: BytesCoder = /* @__PURE__ */ freeze(() => ({
  * coder.encode(Uint8Array.from([1, 2, 3]));
  * ```
  */
-export const createBase58check = (sha256: TArg<BytesFn>): BytesCoder => {
+export const createBase58check = (sha256: BytesFn): BytesCoder => {
   // Validate the hash function at construction time so wrong inputs fail before returning a coder.
   afn(sha256);
   const _sha256 = sha256 as BytesFn;
   return chain(
-    checksum(4, (data: TArg<Uint8Array>) => _sha256(_sha256(data))),
+    checksum(4, (data: Uint8Array) => _sha256(_sha256(data))),
     base58
   );
 };
@@ -974,7 +971,7 @@ export const createBase58check = (sha256: TArg<BytesFn>): BytesCoder => {
  * coder.encode(Uint8Array.from([1, 2, 3]));
  * ```
  */
-export const base58check: (sha256: TArg<BytesFn>) => BytesCoder = createBase58check;
+export const base58check: (sha256: BytesFn) => BytesCoder = createBase58check;
 
 // Bech32 code
 // -----------
@@ -1120,12 +1117,12 @@ export interface Bech32 {
    */
   toWords(from: Uint8Array): number[];
 }
-function genBech32(encoding: 'bech32' | 'bech32m'): TRet<Bech32> {
+function genBech32(encoding: 'bech32' | 'bech32m'): Bech32 {
   // BIP 173 uses final xor constant 1; BIP 350 swaps in 0x2bc830a3 for Bech32m.
   const ENCODING_CONST = encoding === 'bech32' ? 1 : 0x2bc830a3;
   // Public API words are number[], so adapt the fast radix2's Uint8Array protocol at the edge.
   const _words = radix2(5);
-  const toWords = (from: TArg<Uint8Array>): number[] => {
+  const toWords = (from: Uint8Array): number[] => {
     abytes(from);
     // Dedicated 8->5 regrouping (radix2(5).encode semantics) writing the public number[]
     // directly; encode-into-Uint8Array plus a copy loop measurably regressed this hot path.
@@ -1145,7 +1142,7 @@ function genBech32(encoding: 'bech32' | 'bech32m'): TRet<Bech32> {
     if (pos > 0) res[j] = (carry << (5 - pos)) & 31;
     return res;
   };
-  const fromWords = (to: number[]): TRet<Uint8Array> => {
+  const fromWords = (to: number[]): Uint8Array => {
     anumArr('radix2.decode', to);
     // Range-check while packing into the byte buffer: a plain copy would silently
     // truncate out-of-range words. Rejecting negatives is a deliberate fix — the old
@@ -1157,13 +1154,13 @@ function genBech32(encoding: 'bech32' | 'bech32m'): TRet<Bech32> {
       if (w < 0 || w >= 32) throw new Error(`convertRadix2: invalid word=${w}`);
       digits[i] = w;
     }
-    return _words.decode(digits) as TRet<Uint8Array>;
+    return _words.decode(digits) as Uint8Array;
   };
   const fromWordsUnsafe = unsafeWrapper(fromWords);
 
   function encode<Prefix extends string>(
     prefix: Prefix,
-    words: TArg<number[] | Uint8Array>,
+    words: number[] | Uint8Array,
     limit: number | false = 90
   ): `${Lowercase<Prefix>}1${string}` {
     astr('bech32.encode prefix', prefix);
@@ -1218,16 +1215,16 @@ function genBech32(encoding: 'bech32' | 'bech32m'): TRet<Bech32> {
 
   const decodeUnsafe = unsafeWrapper(decode);
 
-  function decodeToBytes(str: string, limit: number | false = 90): TRet<Bech32DecodedWithArray> {
+  function decodeToBytes(str: string, limit: number | false = 90): Bech32DecodedWithArray {
     const { prefix, words } = decode(str, limit);
     return {
       prefix,
       words,
-      bytes: fromWords(words) as TRet<Uint8Array>,
-    } as TRet<Bech32DecodedWithArray>;
+      bytes: fromWords(words) as Uint8Array,
+    } as Bech32DecodedWithArray;
   }
 
-  function encodeFromBytes(prefix: string, bytes: TArg<Uint8Array>) {
+  function encodeFromBytes(prefix: string, bytes: Uint8Array) {
     // Keep the convenience wrapper on encode()'s default 90-char cap; custom limits should call encode(prefix, toWords(bytes), limit).
     return encode(prefix, toWords(bytes));
   }
@@ -1255,7 +1252,7 @@ function genBech32(encoding: 'bech32' | 'bech32m'): TRet<Bech32> {
  * bech32.decode(text);
  * ```
  */
-export const bech32: TRet<Bech32> = /* @__PURE__ */ freeze(() => genBech32('bech32'));
+export const bech32: Bech32 = /* @__PURE__ */ freeze(() => genBech32('bech32'));
 
 /**
  * bech32m from BIP 350. Operates on words.
@@ -1269,7 +1266,7 @@ export const bech32: TRet<Bech32> = /* @__PURE__ */ freeze(() => genBech32('bech
  * bech32m.decode(text);
  * ```
  */
-export const bech32m: TRet<Bech32> = /* @__PURE__ */ freeze(() => genBech32('bech32m'));
+export const bech32m: Bech32 = /* @__PURE__ */ freeze(() => genBech32('bech32m'));
 
 /**
  * ASCII-to-byte decoder. Rejects non-ASCII text and bytes instead of doing UTF-8 replacement.
@@ -1280,8 +1277,8 @@ export const bech32m: TRet<Bech32> = /* @__PURE__ */ freeze(() => genBech32('bec
  * const str = ascii.encode(b); // "ABC"
  * ```
  */
-export const ascii: TRet<BytesCoder> = /* @__PURE__ */ freeze(() => ({
-  encode(data: TArg<Uint8Array>) {
+export const ascii: BytesCoder = /* @__PURE__ */ freeze(() => ({
+  encode(data: Uint8Array) {
     abytes(data);
     for (let i = 0; i < data.length; i++) {
       const byte = data[i]!;
@@ -1325,7 +1322,7 @@ const _isWellFormed: (str: string) => boolean = /* @__PURE__ */ (() =>
 // text codecs.
 const utf8err = (i: number) => new TypeError(`invalid utf8 at byte ${i}`);
 const utf8Fallback: BytesCoder = /* @__PURE__ */ freeze(() => ({
-  encode(data: TArg<Uint8Array>) {
+  encode(data: Uint8Array) {
     abytes(data);
     let res = '';
     for (let i = 0; i < data.length;) {
