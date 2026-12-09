@@ -161,16 +161,6 @@ function abytes(b: Uint8Array | undefined): void {
   if (!isBytes(b)) throw new TypeError('Uint8Array expected');
 }
 
-function isArrayOf(isString: boolean, arr: any[]) {
-  if (!Array.isArray(arr)) return false;
-  if (arr.length === 0) return true;
-  if (isString) {
-    return arr.every((item) => typeof item === 'string');
-  } else {
-    return arr.every((item) => Number.isSafeInteger(item));
-  }
-}
-
 function afn(input: Function): input is Function {
   if (typeof input !== 'function') throw new TypeError('function expected');
   return true;
@@ -186,77 +176,13 @@ function anumber(n: number, title = 'number'): void {
   if (!Number.isSafeInteger(n)) throw new RangeError(`${title}: expected safe integer, got ${n}`);
 }
 
-function anumArr(label: string, input: number[]) {
-  if (!isArrayOf(false, input)) throw new TypeError(`${label}: array of numbers expected`);
-}
-
-// TODO: some recusive type inference so it would check correct order of input/output inside rest?
-// like <string, number>, <number, bytes>, <bytes, float>
-type Chain = [Coder<any, any>, ...Coder<any, any>[]];
-// Extract info from Coder type
-type Input<F> = F extends Coder<infer T, any> ? T : never;
-type Output<F> = F extends Coder<any, infer T> ? T : never;
-// Generic function for arrays
-type First<T> = T extends [infer U, ...any[]] ? U : never;
-type Last<T> = T extends [...any[], infer U] ? U : never;
-type Tail<T> = T extends [any, ...infer U] ? U : never;
-
-type AsChain<C extends Chain, Rest = Tail<C>> = {
-  // C[K] = Coder<Input<C[K]>, Input<Rest[k]>>
-  [K in keyof C]: Coder<Input<C[K]>, Input<K extends keyof Rest ? Rest[K] : any>>;
-};
-
-function chain<T extends Chain & AsChain<T>>(...args: T): Coder<Input<First<T>>, Output<Last<T>>> {
-  const id = (a: any) => a;
-  // Wrap call in closure so JIT can inline calls
-  const wrap = (a: any, b: any) => (c: any) => a(b(c));
-  // Construct chain of args[-1].encode(args[-2].encode([...]))
-  const encode = args.map((x) => x.encode).reduceRight(wrap, id);
-  // Construct chain of args[0].decode(args[1].decode(...))
-  const decode = args.map((x) => x.decode).reduce(wrap, id);
-  return { encode, decode };
-}
-
-// Every byte chain starts with an allocating link (radix2 / radixBaseN / checksum), so decode
-// returns fresh ArrayBuffer-backed bytes even though Coder<F, T> can't express broad-in / narrow-out.
-function bytesChain<
-  T extends Chain &
-    AsChain<T> &
-    [Coder<Uint8Array, any>, ...unknown[]] &
-    [...unknown[], Coder<any, string>],
->(...args: T): BytesCoder {
-  // The constraint above checks the bytes -> string shape; widening here only adds the
-  // fresh-output guarantee for decode() that the single-parameter Coder<F, T> can't carry.
-  const res: Coder<any, any> = chain(...args);
-  return res;
-}
-
-function normalize<T>(fn: (val: T) => T): Coder<T, T> {
-  afn(fn);
-  return { encode: (from: T) => from, decode: (to: T) => fn(to) };
-}
-
-const powers: number[] = /* @__PURE__ */ (() => {
-  let res = [];
-  for (let i = 0; i < 40; i++) res.push(2 ** i);
-  return res;
-})();
-// Indexed copy loops instead of Array.from / Uint8Array.from: those go through the
-// iterator protocol on typed arrays, which is ~10x slower and would swamp the fast
-// links' gains on the conversion boundaries.
-function u8ToNumArr(u8: Uint8Array, len: number = u8.length): number[] {
-  const res = new Array<number>(len);
-  for (let i = 0; i < len; i++) res[i] = u8[i]!;
-  return res;
-}
 // Fast-path links
 // ---------------
-// Used by every built-in codec. Links exchange Uint8Array buffers of digit values /
-// char codes instead of number[] / string[] of single-char strings, avoiding per-symbol
-// heap allocations. Only usable for single-char ASCII alphabets of <= 128 symbols
-// (Int8Array reverse-table limit) with bits in (0..8]. The generic "Slow" originals
-// (multi-char alphabets, digits above 255, bits up to 32) were removed from the library;
-// they live on in test/slow.ts as the differential-testing reference.
+// Links exchange Uint8Array buffers of digit values / char codes instead of number[] /
+// string[] of single-char strings, avoiding per-symbol heap allocations. Only usable for
+// single-char ASCII alphabets of <= 128 symbols with bits in (0..8]. The generic "Slow"
+// originals (multi-char alphabets, digits above 255, bits up to 32) live in test/slow.ts
+// as the differential-testing reference.
 // Validation must stay in sync with the Slow versions: same canonical-padding
 // strictness on decode, same rejection of unknown letters.
 
@@ -283,9 +209,9 @@ const asciiDecoder: { decode: (codes: Uint8Array) => string } | undefined = /* @
 const B2S_CHUNK = 8192; // char codes per String.fromCharCode call, avoids arg-count limits
 function charcodesToString(codes: Uint8Array): string {
   const len = codes.length;
-  // Measured crossover: the TextDecoder's per-call setup dominates below ~12 chars,
-  // where String.fromCharCode wins (bech32 checksums, base58xmr blocks).
-  if (asciiDecoder !== undefined && len >= 12) return asciiDecoder.decode(codes);
+  // Measured crossover on freshly allocated Uint8Arrays: V8 keeps <= 64-byte typed arrays
+  // on-heap, where String.fromCharCode beats TextDecoder's C++ boundary copy by 1.8x-7x.
+  if (asciiDecoder !== undefined && len > 64) return asciiDecoder.decode(codes);
   if (len <= B2S_CHUNK) return String.fromCharCode.apply(null, codes as unknown as number[]);
   let res = '';
   for (let i = 0; i < len; i += B2S_CHUNK)
@@ -293,69 +219,149 @@ function charcodesToString(codes: Uint8Array): string {
   return res;
 }
 
+// Build ASCII encode (digit -> charCode) and decode (charCode -> digit, 0x80 = invalid)
+// tables. Using 0x80 as the invalid sentinel lets decode loops mask indices with `& 0x7f`
+// (eliminating bounds checks) and accumulate `(c | d)` into a single error bitmask (`>> 7`).
+function buildTables(
+  letters: string,
+  aliases?: string,
+  foldCase = false
+): { enc: Uint8Array; dec: Uint8Array } {
+  const len = letters.length;
+  if (len > 128) throw new Error('alphabet: invalid');
+  const enc = new Uint8Array(len);
+  const dec = new Uint8Array(128).fill(0x80);
+  for (let i = 0; i < len; i++) {
+    const code = letters.charCodeAt(i);
+    if (code > 127) throw new Error('alphabet: invalid');
+    enc[i] = code;
+    dec[code] = i;
+    const lc = code | 32;
+    if (foldCase && lc >= 97 && lc <= 122) dec[code ^ 32] = i;
+  }
+  if (aliases !== undefined) {
+    for (let i = 0; i < aliases.length; i += 2) {
+      const code = aliases.charCodeAt(i);
+      const target = dec[aliases.charCodeAt(i + 1)]!;
+      dec[code] = target;
+      if (foldCase) dec[code | 32] = target;
+    }
+  }
+  return { enc, dec };
+}
+
+function throwUnknownLetter(
+  str: string,
+  start: number,
+  end: number,
+  dec: Uint8Array,
+  letters: string,
+  nonAsciiErr?: string
+): void {
+  for (let i = start; i < end; i++) {
+    const c = str.charCodeAt(i);
+    if (c > 127 && nonAsciiErr !== undefined) throw new Error(nonAsciiErr);
+    if (c > 127 || dec[c] === 0x80)
+      throw new Error(`Unknown letter "${str[i]}". Allowed: ${letters}`);
+  }
+}
+
+const idArr = (n: number) => new Uint8Array(n).map((_, i) => i);
+
+function encodeRadix2(
+  bytes: Uint8Array,
+  bits: number,
+  pad: boolean,
+  enc: Uint8Array
+): Uint8Array<ArrayBuffer> {
+  abytes(bytes);
+  const len = bytes.length;
+  const mask = (1 << bits) - 1;
+  const outLen = pad
+    ? Math.ceil(len / (bits === 5 ? 5 : 3)) * (bits === 5 ? 8 : 4)
+    : Math.ceil((len * 8) / bits);
+  const out = new Uint8Array(outLen);
+  let i = 0;
+  let j = 0;
+  if (bits === 6) {
+    for (; i + 2 < len; i += 3) {
+      const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+      out[j++] = enc[n >> 18]!;
+      out[j++] = enc[(n >> 12) & 63]!;
+      out[j++] = enc[(n >> 6) & 63]!;
+      out[j++] = enc[n & 63]!;
+    }
+  } else if (bits === 5) {
+    for (; i + 4 < len; i += 5) {
+      const b2 = bytes[i + 2]!;
+      const hi = (bytes[i]! << 12) | (bytes[i + 1]! << 4) | (b2 >> 4);
+      const lo = ((b2 & 15) << 16) | (bytes[i + 3]! << 8) | bytes[i + 4]!;
+      out[j++] = enc[hi >> 15]!;
+      out[j++] = enc[(hi >> 10) & 31]!;
+      out[j++] = enc[(hi >> 5) & 31]!;
+      out[j++] = enc[hi & 31]!;
+      out[j++] = enc[lo >> 15]!;
+      out[j++] = enc[(lo >> 10) & 31]!;
+      out[j++] = enc[(lo >> 5) & 31]!;
+      out[j++] = enc[lo & 31]!;
+    }
+  }
+  let carry = 0;
+  let pos = 0;
+  for (; i < len; i++) {
+    carry = (carry << 8) | bytes[i]!;
+    pos += 8;
+    for (; pos >= bits; pos -= bits) out[j++] = enc[(carry >> (pos - bits)) & mask]!;
+  }
+  if (pos > 0) out[j++] = enc[(carry << (bits - pos)) & mask]!;
+  if (pad) while (j < outLen) out[j++] = 0x3d;
+  return out;
+}
+
+function checkPad(carry: number, pos: number, bits: number): void {
+  carry = (carry << (8 - pos)) & 0xff;
+  if (pos >= bits) throw new Error('Excess padding');
+  if (carry > 0) throw new Error(`Non-zero padding: ${carry}`);
+}
+
+function decodeRadix2(
+  digits: ArrayLike<number>,
+  bits: number,
+  checkWord = false
+): Uint8Array<ArrayBuffer> {
+  const len = digits.length;
+  const res = new Uint8Array(Math.floor((len * bits) / 8));
+  let carry = 0;
+  let pos = 0;
+  let j = 0;
+  for (let i = 0; i < len; i++) {
+    const w = digits[i]!;
+    if (checkWord && ((w | 0) !== w || (w & ~31) !== 0))
+      throwInvalidWord(w, 'radix2.decode', 'convertRadix2: invalid word=');
+    carry = (carry << bits) | w;
+    pos += bits;
+    for (; pos >= 8; pos -= 8) res[j++] = (carry >> (pos - 8)) & 0xff;
+  }
+  checkPad(carry, pos, bits);
+  return res;
+}
+
+// Byte <-> digit link: encode accepts any bytes, decode always allocates fresh bytes.
+interface RadixCoder extends Coder<Uint8Array, Uint8Array> {
+  decode(digits: Uint8Array): Uint8Array<ArrayBuffer>;
+}
+
 /**
  * Linear 8 <-> bits regrouping (radix2Slow semantics), with Uint8Array digits and
  * preallocated output.
  */
-function radix2(bits: number): Coder<Uint8Array, Uint8Array> {
+function radix2(bits: number): RadixCoder {
   anumber(bits);
   if (bits <= 0 || bits > 8) throw new RangeError('radix2: bits should be in (0..8]');
-  const mask = powers[bits]! - 1;
+  const id = idArr(1 << bits);
   return {
-    encode: (bytes: Uint8Array) => {
-      abytes(bytes);
-      const len = bytes.length;
-      // 8->bits with zero-bit padding of the last digit, like convertRadix2(padding=true)
-      const res = new Uint8Array(Math.ceil((len * 8) / bits));
-      let carry = 0;
-      let pos = 0;
-      let j = 0;
-      for (let i = 0; i < len;) {
-        // At most 7 residual bits plus 24 new bits fit in the signed 32-bit carry.
-        if (i + 2 < len) {
-          carry = (carry << 24) | (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-          pos += 24;
-          i += 3;
-        } else {
-          // Constant mask instead of convertRadix2's exact powers[pos]-1 cleanup: with
-          // bits <= 8 the residual is pos <= 7 bits, so carry needs at most pos + 8 <= 15
-          // meaningful bits. Stale bits in [pos, 16) shift to >= bits on extraction and
-          // are removed by `& mask` there and in the tail below.
-          carry = ((carry << 8) | bytes[i]!) & 0xffff;
-          pos += 8;
-          i++;
-        }
-        // Each input adds at least `bits`, so the first extraction is unconditional.
-        for (;;) {
-          pos -= bits;
-          res[j++] = (carry >> pos) & mask;
-          if (pos < bits) break;
-        }
-      }
-      if (pos > 0) res[j] = (carry << (bits - pos)) & mask;
-      return res as Uint8Array;
-    },
-    decode: (digits: Uint8Array) => {
-      // bits->8, strict canonical form, like convertRadix2(padding=false):
-      // rejects leftover whole input words and non-zero pad bits.
-      const len = digits.length;
-      const res = new Uint8Array(Math.floor((len * bits) / 8));
-      let carry = 0;
-      let pos = 0;
-      let j = 0;
-      for (let i = 0; i < len; i++) {
-        // Same constant-mask carry bound as encode: pos <= 7 residual plus bits <= 8
-        // incoming keeps meaningful carry within 15 bits; stale bits above pos are
-        // masked out on extraction and in the tail check below.
-        carry = ((carry << bits) | digits[i]!) & 0xffff;
-        pos += bits;
-        for (; pos >= 8; pos -= 8) res[j++] = (carry >> (pos - 8)) & 0xff;
-      }
-      carry = (carry << (8 - pos)) & 0xff;
-      if (pos >= bits) throw new Error('Excess padding');
-      if (carry > 0) throw new Error(`Non-zero padding: ${carry}`);
-      return res as Uint8Array;
-    },
+    encode: (bytes: Uint8Array) => encodeRadix2(bytes, bits, false, id),
+    decode: (digits: Uint8Array) => decodeRadix2(digits, bits),
   };
 }
 
@@ -363,83 +369,30 @@ function radix2(bits: number): Coder<Uint8Array, Uint8Array> {
  * Digit <-> letter mapping fused with string join (chain(alphabetSlow(letters), join(''))
  * semantics), via char-code lookup tables.
  */
-function alphabet(letters: string, aliases?: Record<string, string>): Coder<Uint8Array, string> {
-  const len = letters.length;
-  // Larger indexes would wrap in the Int8Array reverse table and decode to wrong digits.
-  if (len > 128) throw new Error('alphabet: max 128 letters');
-  const encTable = new Uint8Array(len);
-  const decTable = new Int8Array(128).fill(-1);
-  for (let i = 0; i < len; i++) {
-    const code = letters.charCodeAt(i);
-    if (letters.codePointAt(i) !== code || code > 127)
-      throw new Error('alphabet: single-char ASCII letters only');
-    encTable[i] = code;
-    decTable[code] = i;
-  }
-  // Aliases decode like their canonical letter (e.g. hex case-folding), without a
-  // separate normalization pass over the input string.
-  if (aliases !== undefined) {
-    for (const alias of Object.keys(aliases)) {
-      const code = alias.charCodeAt(0);
-      const target = decTable[aliases[alias]!.charCodeAt(0)];
-      if (alias.length !== 1 || code > 127 || target === undefined || target === -1)
-        throw new Error(`alphabet: invalid alias ${alias}`);
-      decTable[code] = target;
-    }
-  }
+function alphabet(letters: string): Coder<Uint8Array, string> {
+  const { enc: encTable, dec: decTable } = buildTables(letters);
   return {
     encode: (digits: Uint8Array): string => {
       const codes = new Uint8Array(digits.length);
       for (let i = 0; i < digits.length; i++) {
         const d = digits[i]!;
         const code = encTable[d];
-        // Reuse the table lookup's bounds result for the required per-digit range check.
-        // Chained radix2 always emits digits < 2**bits === len; check anyway so a
-        // mismatched chain throws (like alphabetSlow) instead of silently emitting letter 0.
         if (code === undefined) throw new Error(`alphabet.encode: invalid digit ${d}`);
         codes[i] = code;
       }
       return charcodesToString(codes);
     },
-    decode: (input: string): Uint8Array => {
-      // Uniform label: this is the decode entry link for nopad codecs, padding for padded
-      // ones. Keeps "decode: string expected" identical across all built-in codecs
-      // (released 2.x said "join.decode: string expected").
+    decode: (input: string): Uint8Array<ArrayBuffer> => {
       astr('decode', input);
       const slen = input.length;
       const digits = new Uint8Array(slen);
       for (let i = 0; i < slen; i++) {
         const code = input.charCodeAt(i);
-        const digit = code < 128 ? decTable[code]! : -1;
-        if (digit === -1) throw new Error(`Unknown letter "${input[i]}". Allowed: ${letters}`);
+        const digit = code < 128 ? decTable[code]! : 0x80;
+        if (digit === 0x80) throwUnknownLetter(input, i, slen, decTable, letters);
         digits[i] = digit;
       }
-      return digits as Uint8Array;
-    },
-  };
-}
-
-/**
- * Pad / unpad (paddingSlow semantics), on the joined string.
- */
-function padding(bits: number, chr = '='): Coder<string, string> {
-  anumber(bits);
-  astr('padding', chr);
-  return {
-    encode(data: string): string {
-      while ((data.length * bits) % 8) data += chr;
-      return data;
-    },
-    decode(input: string): string {
-      // Uniform label, see alphabet.decode above.
-      astr('decode', input);
-      let end = input.length;
-      if ((end * bits) % 8) throw new Error('padding: invalid length');
-      for (; end > 0 && input[end - 1] === chr; end--) {
-        const byte = (end - 1) * bits;
-        if (byte % 8 === 0) throw new Error('padding: excess padding');
-      }
-      return input.slice(0, end);
+      return digits;
     },
   };
 }
@@ -459,7 +412,7 @@ function unsafeWrapper<T extends (...args: any) => any>(fn: T) {
   };
 }
 
-function checksum(len: number, fn: BytesFn): Coder<Uint8Array, Uint8Array> {
+function checksum(len: number, fn: BytesFn): RadixCoder {
   anumber(len);
   // Reject degenerate zero-byte checksums up front so callers don't accidentally
   // build a no-op checksum stage.
@@ -492,6 +445,70 @@ function checksum(len: number, fn: BytesFn): Coder<Uint8Array, Uint8Array> {
 // RFC 4648 aka RFC 3548
 // ---------------------
 
+// Fused power-of-two (base16/base32/base64) codec: single pass bytes <-> ASCII chars,
+// no intermediate digit buffers or SlicedString overhead on decode.
+function genRadix2(
+  bits: 4 | 5 | 6,
+  letters: string,
+  pad: boolean,
+  aliases?: string,
+  foldCase = false,
+  nonAsciiErr?: string
+): BytesCoder {
+  const { enc, dec } = buildTables(letters, aliases, foldCase);
+  const b2 = bits * 2;
+  const b3 = bits * 3;
+  const b4 = bits * 4;
+  return {
+    encode: (bytes: Uint8Array): string => charcodesToString(encodeRadix2(bytes, bits, pad, enc)),
+    decode(str: string): Uint8Array<ArrayBuffer> {
+      astr('decode', str);
+      let end = str.length;
+      if (pad) {
+        if ((end * bits) & 7) throw new Error('padding: invalid length');
+        for (; end > 0 && str.charCodeAt(end - 1) === 0x3d; end--) {
+          if (((end - 1) * bits) % 8 === 0) throw new Error('padding: excess padding');
+        }
+      }
+      const res = new Uint8Array(Math.floor((end * bits) / 8));
+      let carry = 0;
+      let pos = 0;
+      let i = 0;
+      let j = 0;
+      let bad = 0;
+      // 4 chars at a time: residual <= 7 + 4*bits <= 27 (bits=5) or 0+24 (bits=6) fits in int32.
+      for (; i + 3 < end; i += 4) {
+        const c0 = str.charCodeAt(i);
+        const c1 = str.charCodeAt(i + 1);
+        const c2 = str.charCodeAt(i + 2);
+        const c3 = str.charCodeAt(i + 3);
+        const d0 = dec[c0 & 0x7f]!;
+        const d1 = dec[c1 & 0x7f]!;
+        const d2 = dec[c2 & 0x7f]!;
+        const d3 = dec[c3 & 0x7f]!;
+        bad |= c0 | c1 | c2 | c3 | d0 | d1 | d2 | d3;
+        carry = (carry << b4) | (d0 << b3) | (d1 << b2) | (d2 << bits) | d3;
+        pos += b4;
+        for (; pos >= 8; pos -= 8) res[j++] = (carry >> (pos - 8)) & 0xff;
+      }
+      for (; i < end; i++) {
+        const c = str.charCodeAt(i);
+        const d = dec[c & 0x7f]!;
+        bad |= c | d;
+        carry = ((carry << bits) | d) & 0xffff;
+        pos += bits;
+        if (pos >= 8) {
+          pos -= 8;
+          res[j++] = (carry >> pos) & 0xff;
+        }
+      }
+      if (bad >> 7) throwUnknownLetter(str, 0, end, dec, letters, nonAsciiErr);
+      checkPad(carry, pos, bits);
+      return res;
+    },
+  };
+}
+
 /**
  * base16 encoding from RFC 4648.
  * This codec uses RFC 4648 Table 5's uppercase alphabet directly.
@@ -504,8 +521,11 @@ function checksum(len: number, fn: BytesFn): Coder<Uint8Array, Uint8Array> {
  * ```
  */
 export const base16: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(radix2(4), alphabet('0123456789ABCDEF'))
+  genRadix2(4, '0123456789ABCDEF', false)
 );
+
+const B32_STD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const B32_HEX = '0123456789ABCDEFGHIJKLMNOPQRSTUV';
 
 /**
  * base32 encoding from RFC 4648. Has padding.
@@ -521,9 +541,7 @@ export const base16: BytesCoder = /* @__PURE__ */ freeze(() =>
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base32: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(radix2(5), alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'), padding(5))
-);
+export const base32: BytesCoder = /* @__PURE__ */ freeze(() => genRadix2(5, B32_STD, true));
 
 /**
  * base32 encoding from RFC 4648. No padding.
@@ -538,9 +556,7 @@ export const base32: BytesCoder = /* @__PURE__ */ freeze(() =>
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base32nopad: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(radix2(5), alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'))
-);
+export const base32nopad: BytesCoder = /* @__PURE__ */ freeze(() => genRadix2(5, B32_STD, false));
 /**
  * base32 encoding from RFC 4648. Padded. Compared to ordinary `base32`, slightly different alphabet.
  * RFC 4648 §7 Table 4 uses uppercase letters, and we intentionally keep that table without case-folding decode input.
@@ -553,9 +569,7 @@ export const base32nopad: BytesCoder = /* @__PURE__ */ freeze(() =>
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base32hex: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(radix2(5), alphabet('0123456789ABCDEFGHIJKLMNOPQRSTUV'), padding(5))
-);
+export const base32hex: BytesCoder = /* @__PURE__ */ freeze(() => genRadix2(5, B32_HEX, true));
 
 /**
  * base32 encoding from RFC 4648. No padding. Compared to ordinary `base32`, slightly different alphabet.
@@ -570,9 +584,8 @@ export const base32hex: BytesCoder = /* @__PURE__ */ freeze(() =>
  * ```
  */
 export const base32hexnopad: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(radix2(5), alphabet('0123456789ABCDEFGHIJKLMNOPQRSTUV'))
+  genRadix2(5, B32_HEX, false)
 );
-const BASE32_CROCKFORD_ASCII = /^[\x00-\x7f]*$/;
 /**
  * base32 encoding from RFC 4648. Doug Crockford's version.
  * See {@link https://www.crockford.com/base32.html | Douglas Crockford's Base32}.
@@ -585,58 +598,55 @@ const BASE32_CROCKFORD_ASCII = /^[\x00-\x7f]*$/;
  * ```
  */
 export const base32crockford: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(
-    radix2(5),
-    alphabet('0123456789ABCDEFGHJKMNPQRSTVWXYZ'),
-    normalize((s: string) => {
-      astr('base32crockford.decode', s);
-      const upper = s.toUpperCase();
-      if (s !== upper && !BASE32_CROCKFORD_ASCII.test(s))
-        throw new Error('base32crockford.decode: ASCII expected');
-      return upper.replace(/O/g, '0').replace(/[IL]/g, '1');
-    })
+  genRadix2(
+    5,
+    '0123456789ABCDEFGHJKMNPQRSTVWXYZ',
+    false,
+    'O0I1L1',
+    true,
+    'base32crockford.decode: ASCII expected'
   )
 );
 
 // Built-in base64 conversion https://caniuse.com/mdn-javascript_builtins_uint8array_frombase64
-// Require both directions before taking the native fast path, so base64/base64url don't mix native and JS behavior.
+// Require both directions + subarray offset self-check (guards buggy experimental V8 --js-base-64).
 // prettier-ignore
-const hasBase64Builtin: boolean = /* @__PURE__ */ (() =>
-  typeof (Uint8Array as any).from([]).toBase64 === 'function' &&
-  typeof (Uint8Array as any).fromBase64 === 'function')();
+const hasBase64Builtin: boolean = /* @__PURE__ */ (() => {
+  const s: any = Uint8Array.of(1, 2).subarray(1);
+  return typeof s.toBase64 === 'function' && typeof (Uint8Array as any).fromBase64 === 'function' && s.toBase64() === 'Ag==';
+})();
 
-// Native `Uint8Array.fromBase64()` accepts these ASCII whitespace chars.
-// Reject them first so the native base64 path still follows RFC 4648 §3.3.
-// ASCII whitespace is U+0009 TAB, U+000A LF, U+000C FF, U+000D CR, or U+0020 SPACE
+// Native `Uint8Array.fromBase64()` accepts ASCII whitespace (U+0009/000A/000C/000D/0020).
+// Reject them first so the native path still follows RFC 4648 §3.3; nopad also rejects '='.
 const ASCII_WHITESPACE = /[\t\n\f\r ]/;
 
-const decodeBase64Builtin = (s: string, isUrl: boolean) => {
-  astr('base64', s);
+function wrapBase64Native(fallback: BytesCoder, isUrl: boolean, pad: boolean): BytesCoder {
+  if (!hasBase64Builtin) return fallback;
   const alphabet = isUrl ? 'base64url' : 'base64';
-  // Per spec, .fromBase64 already throws on any other non-alphabet symbols except ASCII whitespace
-  // And checking just for whitespace makes decoding about 3x faster than a full range check.
-  // lastChunkHandling: 'strict' rejects loose tails and non-zero pad bits so native decoding stays canonical.
-  if (s.length > 0 && ASCII_WHITESPACE.test(s)) throw new Error('invalid base64');
-  return (Uint8Array as any).fromBase64(s, { alphabet, lastChunkHandling: 'strict' });
-};
+  // Pass undefined for default padded base64 so V8 skips options-bag property lookups (~55ns).
+  const encOpts = isUrl || !pad ? { alphabet, omitPadding: !pad } : undefined;
+  const decOpts = { alphabet, lastChunkHandling: pad ? 'strict' : 'loose' };
+  return {
+    encode: (b) => (abytes(b), (b as any).toBase64(encOpts)),
+    decode(s) {
+      astr('base64', s);
+      // Pure-JS fused decode beats C++ fromBase64 options-bag + regex overhead on short strings.
+      if (s.length < 128) return fallback.decode(s);
+      if (ASCII_WHITESPACE.test(s) || (!pad && s.includes('='))) throw new Error('invalid base64');
+      if (!pad && s.length & 3) fallback.decode(s.slice(-(s.length & 3)));
+      return (Uint8Array as any).fromBase64(s, decOpts);
+    },
+  };
+}
+
+const B64_STD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
 /** base64 from RFC 4648. Padded. Pure JS version */
-const base64Fallback: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(
-    radix2(6),
-    alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'),
-    padding(6)
-  )
-);
+const base64Fallback: BytesCoder = /* @__PURE__ */ freeze(() => genRadix2(6, B64_STD, true));
 
 /** base64url from RFC 4648. Padded. Pure JS version */
-const base64urlFallback: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(
-    radix2(6),
-    alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'),
-    padding(6)
-  )
-);
+const base64urlFallback: BytesCoder = /* @__PURE__ */ freeze(() => genRadix2(6, B64_URL, true));
 
 /**
  * base64 from RFC 4648. Padded.
@@ -650,11 +660,9 @@ const base64urlFallback: BytesCoder = /* @__PURE__ */ freeze(() =>
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-// prettier-ignore
-export const base64: BytesCoder = /* @__PURE__ */ freeze(() => hasBase64Builtin ? {
-  encode(b) { abytes(b); return (b as any).toBase64(); },
-  decode(s) { return decodeBase64Builtin(s, false); },
-} : base64Fallback);
+export const base64: BytesCoder = /* @__PURE__ */ freeze(() =>
+  wrapBase64Native(base64Fallback, false, true)
+);
 /**
  * base64 from RFC 4648. No padding.
  * Use `base64` for padded version.
@@ -667,10 +675,7 @@ export const base64: BytesCoder = /* @__PURE__ */ freeze(() => hasBase64Builtin 
  * ```
  */
 export const base64nopad: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(
-    radix2(6),
-    alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/')
-  )
+  wrapBase64Native(genRadix2(6, B64_STD, false), false, false)
 );
 
 /**
@@ -685,11 +690,9 @@ export const base64nopad: BytesCoder = /* @__PURE__ */ freeze(() =>
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-// prettier-ignore
-export const base64url: BytesCoder = /* @__PURE__ */ freeze(() => hasBase64Builtin ? {
-  encode(b) { abytes(b); return (b as any).toBase64({ alphabet: 'base64url' }); },
-  decode(s) { return decodeBase64Builtin(s, true); },
-} : base64urlFallback);
+export const base64url: BytesCoder = /* @__PURE__ */ freeze(() =>
+  wrapBase64Native(base64urlFallback, true, true)
+);
 
 /**
  * base64 from RFC 4648, using URL-safe alphabet. No padding.
@@ -703,151 +706,155 @@ export const base64url: BytesCoder = /* @__PURE__ */ freeze(() => hasBase64Built
  * ```
  */
 export const base64urlnopad: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(
-    radix2(6),
-    alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_')
-  )
+  wrapBase64Native(genRadix2(6, B64_URL, false), true, false)
 );
 
 // baseN radix code (base58, base36)
 // ---------------------------------
-// Base conversion 256 <-> BASE done on 16-bit limbs, five baseN digits (one divmod by
-// BASE**5) per pass, ~10x fewer inner-loop iterations than digit-at-a-time conversion.
-// Exactness: every intermediate is a non-negative integer below 2**53, so float64
-// arithmetic (including Math.floor of the quotients) is exact for any GROUP = BASE**5 < 2**30:
-// - encode: carry * 2**16 + limb < BASE**5 * 2**16 < 2**46
-// - decode: limb * BASE**5 + carry < 2**16 * BASE**5 + 2**30 < 2**46
+// Base conversion 256 <-> BASE done on 24-bit Int32Array limbs (V8 SMI range) and 4-digit
+// groups (BASE**4), using round-up float64 reciprocal `(1 + 3e-16) / GROUP` so `(cur * inv) | 0`
+// replaces float64 division with zero correction branch (exhaustively verified over [0, 2**24)):
+// - encode: cur < BASE**4 * 2**24 < 2**48 < 2**53
+// - decode: cur < 2**24 * BASE**4 + BASE**4 < 2**48 < 2**53; divide by 2**24 is exact
 // Still O(n^2) overall like any positional-base conversion — see the base58 DoS note.
-// GROUP literals (not `BASE ** 5`) so bundlers can drop unused coders as dead code.
-const B58_GROUP = 656356768; // 58**5 < 2**30
-const B36_GROUP = 60466176; // 36**5 < 2**26
+const B58_ABC = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const RADIX_BASE_N_MAX_LENGTH = 65536;
 const BASE_N_MAX_BYTES = 2048;
 const BASE_N_MAX_CHARS = 4096;
 
-// Byte <-> baseN digit link: encode accepts any bytes, decode always allocates its output.
-interface RadixCoder extends Coder<Uint8Array, Uint8Array> {
-  decode(digits: Uint8Array): Uint8Array<ArrayBuffer>;
+function baseNEncode(bytes: Uint8Array, BASE: number, enc: Uint8Array): Uint8Array<ArrayBuffer> {
+  const blen = bytes.length;
+  if (blen === 0) return new Uint8Array(0);
+  let zeros = 0;
+  while (zeros < blen - 1 && bytes[zeros] === 0) zeros++;
+  const sigBytes = blen - zeros;
+  const nlimbs = ((sigBytes + 2) / 3) | 0;
+  const limbs = new Int32Array(nlimbs);
+  for (let i = zeros, b = sigBytes % 3 || 3, l = 0; i < blen; b = 3) {
+    let v = 0;
+    for (let e = i + b; i < e; i++) v = (v << 8) | bytes[i]!;
+    limbs[l++] = v;
+  }
+  const b2 = BASE * BASE;
+  const GROUP = b2 * b2;
+  const invGroup = (1 + 3e-16) / GROUP;
+  const groups: number[] = [];
+  let pos = 0;
+  while (pos < nlimbs) {
+    let carry = 0;
+    for (let k = pos; k < nlimbs; k++) {
+      const cur = carry * 16777216 + limbs[k]!;
+      const q = (cur * invGroup) | 0;
+      carry = cur - q * GROUP;
+      limbs[k] = q;
+    }
+    groups.push(carry);
+    while (pos < nlimbs && limbs[pos] === 0) pos++;
+  }
+  const top = groups.length - 1;
+  let sig = top * 4 + 1;
+  for (let v = groups[top]!; v >= BASE; v = (v / BASE) | 0) sig++;
+  const res = new Uint8Array(zeros + sig);
+  if (zeros > 0) res.fill(enc[0]!, 0, zeros);
+  let j = res.length - 1;
+  for (let g = 0; g <= top; g++) {
+    let v = groups[g]!;
+    for (let k = g < top ? 4 : j - zeros + 1; k > 0; k--) {
+      const q = (v / BASE) | 0;
+      res[j--] = enc[v - q * BASE]!;
+      v = q;
+    }
+  }
+  return res;
 }
-const radixBaseN = (BASE: number, GROUP: number): RadixCoder => ({
-  encode: (bytes: Uint8Array) => {
-    abytes(bytes);
-    const blen = bytes.length;
-    if (blen === 0) return new Uint8Array(0);
-    if (blen >= RADIX_BASE_N_MAX_LENGTH) throw new Error('invalid length');
-    // Leading zero bytes map 1:1 to leading zero digits (at most blen-1 explicit zeros;
-    // an all-zero value still contributes one digit below).
-    let zeros = 0;
-    while (zeros < blen - 1 && bytes[zeros] === 0) zeros++;
-    // Pack big-endian 16-bit limbs; odd length makes the top limb a single byte.
-    const nlimbs = Math.ceil(blen / 2);
-    const limbs = new Uint16Array(nlimbs);
-    const odd = blen & 1;
-    if (odd) limbs[0] = bytes[0]!;
-    for (let i = odd, j = odd; i < blen; i += 2, j++) limbs[j] = (bytes[i]! << 8) | bytes[i + 1]!;
-    // Repeated divmod by BASE**5; each pass emits one 5-digit group, least significant
-    // first. No carry-overflow guard like convertRadix had: that one faced arbitrary
-    // caller-chosen bases, while these bounds are static and proven exact above.
-    const groups: number[] = [];
-    let pos = 0; // limbs before pos are known zero
-    while (pos < nlimbs) {
-      let carry = 0;
-      for (let i = pos; i < nlimbs; i++) {
-        const cur = carry * 0x10000 + limbs[i]!;
-        const q = Math.floor(cur / GROUP);
-        carry = cur - q * GROUP;
-        limbs[i] = q;
-        if (q === 0 && i === pos) pos++;
-      }
-      groups.push(carry);
+
+function baseNDecode(
+  str: string,
+  BASE: number,
+  dec: Uint8Array,
+  z0: number,
+  abc: string
+): Uint8Array<ArrayBuffer> {
+  const slen = str.length;
+  if (slen === 0) return new Uint8Array(0);
+  let zeros = 0;
+  while (zeros < slen - 1 && str.charCodeAt(zeros) === z0) zeros++;
+  const sigChars = slen - zeros;
+  const limbs = new Int32Array((((sigChars * 6) / 24) | 0) + 2);
+  let used = 0;
+  let bad = 0;
+  for (let i = zeros, group = sigChars & 3 || 4; i < slen; group = 4) {
+    let gval = 0;
+    let factor = 1;
+    for (const end = i + group; i < end; i++) {
+      const c = str.charCodeAt(i);
+      const d = dec[c & 0x7f]!;
+      bad |= c | d;
+      gval = gval * BASE + d;
+      factor *= BASE;
     }
-    // The top group is nonzero unless the whole value is zero, so total significant
-    // digit count is 5 per full group plus the top group's own width. (Writing 5 digits
-    // per group and trimming via subarray is smaller code, but the offset view slows
-    // encode ~25% and base58xmr 2x — measured.)
-    const top = groups.length - 1;
-    let sig = top * 5;
-    for (let v = groups[top]!; ; v = Math.floor(v / BASE)) {
-      sig++;
-      if (v < BASE) break;
-    }
-    const res = new Uint8Array(zeros + sig); // leading zero digits are already 0
-    let j = res.length - 1;
-    for (let g = 0; g < top; g++) {
-      let v = groups[g]!;
-      for (let k = 0; k < 5; k++) {
-        res[j--] = v % BASE;
-        v = Math.floor(v / BASE);
-      }
-    }
-    for (let v = groups[top]!; j >= zeros; v = Math.floor(v / BASE)) res[j--] = v % BASE;
-    return res;
-  },
-  decode: (digits: Uint8Array) => {
-    abytes(digits);
-    const dlen = digits.length;
-    if (dlen === 0) return new Uint8Array(0);
-    if (dlen >= RADIX_BASE_N_MAX_LENGTH) throw new Error('invalid length');
-    let zeros = 0;
-    while (zeros < dlen - 1 && digits[zeros] === 0) zeros++;
-    // Multiply-accumulate 16-bit limbs (little-endian, `used` live) group by group,
-    // most significant group first; the first group may be shorter than 5 digits, and
-    // its BASE**group factor falls out of the digit fold.
-    const limbs = new Uint16Array(Math.ceil((dlen * 6) / 16) + 1);
-    let used = 0;
-    let i = 0;
-    let group = dlen % 5 || 5;
-    while (i < dlen) {
-      let gval = 0;
-      let factor = 1;
-      for (const end = i + group; i < end; i++) {
-        const d = digits[i]!;
-        // Unreachable through the public chain (alphabet emits digits < BASE); guards
-        // internal misuse from silently corrupting output.
-        if (d >= BASE) throw new Error(`invalid integer: ${d}`);
-        gval = gval * BASE + d;
-        factor *= BASE;
-      }
-      group = 5;
-      let carry = gval;
-      for (let k = 0; k < used; k++) {
-        const cur = limbs[k]! * factor + carry;
-        carry = Math.floor(cur / 0x10000);
-        limbs[k] = cur - carry * 0x10000;
-      }
-      for (; carry > 0; carry = Math.floor(carry / 0x10000)) limbs[used++] = carry % 0x10000;
-    }
-    // used === 0 means the value is zero: it still contributes one byte, like a lone
-    // zero digit does.
-    const valueBytes = used === 0 ? 1 : used * 2 - (limbs[used - 1]! < 256 ? 1 : 0);
-    const res = new Uint8Array(zeros + valueBytes); // leading zero bytes are already 0
-    let j = res.length - 1;
+    let carry = gval;
     for (let k = 0; k < used; k++) {
-      const limb = limbs[k]!;
-      res[j--] = limb & 0xff;
-      if (j >= zeros) res[j--] = limb >> 8;
+      const cur = limbs[k]! * factor + carry;
+      carry = Math.floor(cur / 16777216);
+      limbs[k] = cur - carry * 16777216;
     }
-    return res;
-  },
+    if (carry > 0) limbs[used++] = carry;
+  }
+  if (bad >> 7) throwUnknownLetter(str, zeros, slen, dec, abc);
+  const top = used > 0 ? limbs[used - 1]! : 0;
+  const valueBytes = used === 0 ? 1 : (used - 1) * 3 + (top >= 65536 ? 3 : top >= 256 ? 2 : 1);
+  const res = new Uint8Array(zeros + valueBytes);
+  let j = res.length - 1;
+  for (let k = 0; k < used; k++) {
+    const limb = limbs[k]!;
+    res[j--] = limb & 0xff;
+    if (j >= zeros) res[j--] = (limb >> 8) & 0xff;
+    if (j >= zeros) res[j--] = limb >> 16;
+  }
+  return res;
+}
+
+const B58_T = /* @__PURE__ */ buildTables(B58_ABC);
+const radix58: RadixCoder = /* @__PURE__ */ freeze(() => {
+  const id = idArr(58);
+  return {
+    encode: (bytes: Uint8Array) => {
+      abytes(bytes);
+      if (bytes.length >= RADIX_BASE_N_MAX_LENGTH) throw new Error('invalid length');
+      return baseNEncode(bytes, 58, id);
+    },
+    decode: (digits: Uint8Array) => {
+      abytes(digits);
+      const dlen = digits.length;
+      if (dlen >= RADIX_BASE_N_MAX_LENGTH) throw new Error('invalid length');
+      let s = '';
+      for (let i = 0; i < dlen; i++) {
+        const d = digits[i]!;
+        if (d >= 58) throw new Error(`invalid integer: ${d}`);
+        s += B58_ABC[d]!;
+      }
+      return baseNDecode(s, 58, B58_T.dec, 0x31, B58_ABC);
+    },
+  };
 });
 
-const genBaseN = (radix: RadixCoder, abc: string): BytesCoder => {
-  const letters = alphabet(abc);
+const genBaseN = (BASE: number, abc: string): BytesCoder => {
+  const { enc, dec } = abc === B58_ABC ? B58_T : buildTables(abc);
+  const z0 = enc[0]!;
   return {
     encode(bytes: Uint8Array): string {
       abytes(bytes);
       if (bytes.length > BASE_N_MAX_BYTES) throw new Error('invalid length');
-      return letters.encode(radix.encode(bytes));
+      return charcodesToString(baseNEncode(bytes, BASE, enc));
     },
     decode(str: string): Uint8Array<ArrayBuffer> {
       astr('baseN.decode', str);
       if (str.length > BASE_N_MAX_CHARS) throw new Error('invalid length');
-      return radix.decode(letters.decode(str));
+      return baseNDecode(str, BASE, dec, z0, abc);
     },
   };
 };
-
-const radix58: RadixCoder = /* @__PURE__ */ radixBaseN(58, B58_GROUP);
 
 /**
  * base36: lowercase alphanumeric, big-endian positional (multibase `k` payload,
@@ -861,10 +868,10 @@ const radix58: RadixCoder = /* @__PURE__ */ radixBaseN(58, B58_GROUP);
  * ```
  */
 export const base36: BytesCoder = /* @__PURE__ */ freeze(() =>
-  genBaseN(radixBaseN(36, B36_GROUP), '0123456789abcdefghijklmnopqrstuvwxyz')
+  genBaseN(36, '0123456789abcdefghijklmnopqrstuvwxyz')
 );
 
-const genBase58 = (abc: string) => genBaseN(radix58, abc);
+const genBase58 = (abc: string) => genBaseN(58, abc);
 
 /**
  * base58: base64 without ambigous characters +, /, 0, O, I, l.
@@ -876,9 +883,7 @@ const genBase58 = (abc: string) => genBaseN(radix58, abc);
  * // => Uint8Array.from([0, 1, 2])
  * ```
  */
-export const base58: BytesCoder = /* @__PURE__ */ freeze(() =>
-  genBase58('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz')
-);
+export const base58: BytesCoder = /* @__PURE__ */ freeze(() => genBase58(B58_ABC));
 /**
  * base58: flickr version. Check out `base58`.
  * @example
@@ -922,33 +927,34 @@ const XMR_BLOCK_LEN = [0, 2, 3, 5, 6, 7, 9, 10, 11];
 export const base58xmr: BytesCoder = /* @__PURE__ */ freeze(() => ({
   encode(data: Uint8Array) {
     abytes(data);
-    let res = '';
-    for (let i = 0; i < data.length; i += 8) {
-      const block = data.subarray(i, i + 8);
-      res += base58.encode(block).padStart(XMR_BLOCK_LEN[block.length]!, '1');
+    const len = data.length;
+    const out = new Uint8Array((len >> 3) * 11 + XMR_BLOCK_LEN[len & 7]!);
+    out.fill(0x31);
+    for (let i = 0, j = 0; i < len; i += 8) {
+      const sub = data.subarray(i, i + 8);
+      const chars = XMR_BLOCK_LEN[sub.length]!;
+      const block = baseNEncode(sub, 58, B58_T.enc);
+      out.set(block, j + chars - block.length);
+      j += chars;
     }
-    return res;
+    return charcodesToString(out);
   },
   decode(str: string) {
     astr('base58xmr.decode', str);
     const strLen = str.length;
-    // Only the last block may be short, and only to one of the XMR_BLOCK_LEN widths —
-    // so the output length is known up front and blocks write into place. Growing a
-    // number[] via concat per block was quadratic; this keeps decode linear like the
-    // block encoding always intended.
     const tailChars = strLen % 11;
     const tailBytes = tailChars === 0 ? 0 : XMR_BLOCK_LEN.indexOf(tailChars);
     if (tailBytes === -1) throw new Error(`base58xmr: invalid block length ${tailChars}`);
     const res = new Uint8Array(Math.floor(strLen / 11) * 8 + tailBytes);
-    let w = 0;
-    for (let i = 0; i < strLen; i += 11) {
+    for (let i = 0, w = 0; i < strLen; i += 11) {
       const slice = str.slice(i, i + 11);
       const blockLen = slice.length === 11 ? 8 : tailBytes;
       const block = base58.decode(slice);
-      for (let j = 0; j < block.length - blockLen; j++) {
+      const diff = block.length - blockLen;
+      for (let j = 0; j < diff; j++) {
         if (block[j] !== 0) throw new Error('base58xmr: wrong padding');
       }
-      for (let j = block.length - blockLen; j < block.length; j++) res[w++] = block[j]!;
+      for (let j = diff; j < block.length; j++) res[w++] = block[j]!;
     }
     return res;
   },
@@ -975,10 +981,11 @@ export const createBase58check = (sha256: HashFn): BytesCoder => {
   // Validate the hash function at construction time so wrong inputs fail before returning a coder.
   afn(sha256);
   const _sha256 = sha256 as BytesFn;
-  return bytesChain(
-    checksum(4, (data: Uint8Array) => _sha256(_sha256(data))),
-    base58
-  );
+  const chk = checksum(4, (data: Uint8Array) => _sha256(_sha256(data)));
+  return {
+    encode: (data) => base58.encode(chk.encode(data)),
+    decode: (str) => chk.decode(base58.decode(str)),
+  };
 };
 
 /**
@@ -1018,64 +1025,79 @@ export interface Bech32DecodedWithArray<Prefix extends string = string> {
   bytes: Uint8Array<ArrayBuffer>;
 }
 
-// BIP 173 character table.
-// Callers adapt the public number[] words API to Uint8Array at the edges (wordsToU8 below):
-// feeding number[] into alphabet.encode would work at runtime, but it turns the shared
-// hot loop polymorphic and measurably slows the RFC 4648 codecs using the same literal.
-const BECH_ALPHABET: Coder<Uint8Array, string> = /* @__PURE__ */ alphabet(
-  'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
-);
-const BECH_UPPERCASE_PRINTABLE = /^[\x21-\x60\x7b-\x7e]+$/;
-
-function assertBech32Printable(label: string, value: string): void {
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c < 33 || c > 126) throw new Error(`${label}: printable ASCII expected`);
+// BIP 173 character tables + 32-entry 5-bit polymod lookup table (128 bytes).
+// In BECH_DEC: bits 0..4 = 5-bit value, bit 5 (0x20) = lower, bit 6 (0x40) = upper, bit 7 (0x80) = invalid.
+const BECH_STR = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+const BECH_TABLES = /* @__PURE__ */ (() => {
+  const { enc, dec } = buildTables(BECH_STR);
+  for (let i = 0; i < 32; i++) {
+    const c = enc[i]!;
+    if (c >= 97) {
+      dec[c] = i | 0x20;
+      dec[c - 32] = i | 0x40;
+    }
   }
+  const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  const polymod = new Int32Array(32);
+  for (let b = 0; b < 32; b++) {
+    let x = 0;
+    for (let i = 0; i < 5; i++) if ((b >> i) & 1) x ^= gen[i]!;
+    polymod[b] = x;
+  }
+  return { enc, dec, polymod };
+})();
+
+function polymodStep(chk: number): number {
+  return ((chk & 0x1ffffff) << 5) ^ BECH_TABLES.polymod[chk >>> 25]!;
 }
 
-// Range-checks while packing: a plain copy would silently wrap out-of-range words
-// (256 -> 0 would encode to a valid letter). Same message the old slow alphabet threw.
-function wordsToU8(words: number[]): Uint8Array {
-  const len = words.length;
-  const res = new Uint8Array(len);
+function throwInvalidWord(w: number, label: string, msg: string): never {
+  if (typeof w !== 'number' || !Number.isSafeInteger(w))
+    throw new TypeError(`${label}: array of numbers expected`);
+  throw new Error(`${msg}${w}`);
+}
+
+function bechToWords(from: Uint8Array): number[] {
+  abytes(from);
+  const len = from.length;
+  const res = new Array<number>(Math.ceil((len * 8) / 5));
+  let carry = 0;
+  let pos = 0;
+  let j = 0;
   for (let i = 0; i < len; i++) {
-    const w = words[i]!;
-    if (w < 0 || w >= 32) throw new Error(`alphabet.encode: invalid digit ${w}`);
-    res[i] = w;
+    carry = (carry << 8) | from[i]!;
+    pos += 8;
+    for (; pos >= 5; pos -= 5) res[j++] = (carry >> (pos - 5)) & 31;
   }
+  if (pos > 0) res[j] = (carry << (5 - pos)) & 31;
   return res;
 }
 
-// BIP 173 `bech32_polymod` GEN coefficients.
-const POLYMOD_GENERATORS = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
-// BIP 173 step split: this applies the polymod state transition before callers xor in the next 5-bit value.
-function bech32Polymod(pre: number): number {
-  const b = pre >> 25;
-  let chk = (pre & 0x1ffffff) << 5;
-  for (let i = 0; i < POLYMOD_GENERATORS.length; i++) {
-    if (((b >> i) & 1) === 1) chk ^= POLYMOD_GENERATORS[i]!;
+function bechPrefix(str: string, end: number, label: string, out?: Uint8Array): number {
+  let chk = 1;
+  let flags = 0;
+  for (let i = 0; i < end; i++) {
+    let c = str.charCodeAt(i);
+    if (c < 33 || c > 126) throw new Error(`${label}: printable ASCII expected`);
+    const lc = c | 32;
+    if (lc >= 97 && lc <= 122) {
+      flags |= c === lc ? 0x20 : 0x40;
+      c = lc;
+    }
+    if (out !== undefined) out[i] = c;
+    chk = polymodStep(chk) ^ (c >> 5);
   }
-  return chk;
+  chk = polymodStep(chk);
+  // Low 5 bits (c & 0x1f) are identical for 'A'..'Z' and 'a'..'z'.
+  for (let i = 0; i < end; i++) chk = polymodStep(chk) ^ (str.charCodeAt(i) & 0x1f);
+  // Pack 2 case bits (flags: 0x20/0x40) above the 30-bit polymod state (bits 30..31).
+  return chk | (flags << 25);
 }
 
-function bechChecksum(prefix: string, words: number[], encodingConst = 1): string {
-  const len = prefix.length;
-  let chk = 1;
-  for (let i = 0; i < len; i++) {
-    const c = prefix.charCodeAt(i);
-    if (c < 33 || c > 126) throw new Error(`Invalid prefix (${prefix})`);
-    chk = bech32Polymod(chk) ^ (c >> 5);
-  }
-  chk = bech32Polymod(chk);
-  for (let i = 0; i < len; i++) chk = bech32Polymod(chk) ^ (prefix.charCodeAt(i) & 0x1f);
-  for (let v of words) chk = bech32Polymod(chk) ^ v;
-  for (let i = 0; i < 6; i++) chk = bech32Polymod(chk);
-  // BIP 173/BIP 350: xor the final checksum constant, then emit the 30-bit state as six 5-bit symbols.
-  chk ^= encodingConst;
-  const sum = new Uint8Array(6);
-  for (let i = 0; i < 6; i++) sum[i] = (chk >>> (5 * (5 - i))) & 31;
-  return BECH_ALPHABET.encode(sum);
+function bechFromWords(to: number[], trusted: boolean): Uint8Array<ArrayBuffer> {
+  if (!trusted && !Array.isArray(to))
+    throw new TypeError('radix2.decode: array of numbers expected');
+  return decodeRadix2(to, 5, !trusted);
 }
 
 /** bech32 codec surface. */
@@ -1146,42 +1168,8 @@ export interface Bech32 {
 function genBech32(encoding: 'bech32' | 'bech32m'): Bech32 {
   // BIP 173 uses final xor constant 1; BIP 350 swaps in 0x2bc830a3 for Bech32m.
   const ENCODING_CONST = encoding === 'bech32' ? 1 : 0x2bc830a3;
-  // Public API words are number[], so adapt the fast radix2's Uint8Array protocol at the edge.
-  const _words = radix2(5);
-  const toWords = (from: Uint8Array): number[] => {
-    abytes(from);
-    // Dedicated 8->5 regrouping (radix2(5).encode semantics) writing the public number[]
-    // directly; encode-into-Uint8Array plus a copy loop measurably regressed this hot path.
-    const len = from.length;
-    const res = new Array<number>(Math.ceil((len * 8) / 5));
-    let carry = 0;
-    let pos = 0;
-    let j = 0;
-    for (let i = 0; i < len; i++) {
-      // No carry cleanup needed: stale bits sit above pos and every extraction (including
-      // the tail below) masks with `& 31`, so they never reach the output. Masking carry
-      // here measurably slowed the loop.
-      carry = (carry << 8) | from[i]!;
-      pos += 8;
-      for (; pos >= 5; pos -= 5) res[j++] = (carry >> (pos - 5)) & 31;
-    }
-    if (pos > 0) res[j] = (carry << (5 - pos)) & 31;
-    return res;
-  };
-  const fromWords = (to: number[]): Uint8Array<ArrayBuffer> => {
-    anumArr('radix2.decode', to);
-    // Range-check while packing into the byte buffer: a plain copy would silently
-    // truncate out-of-range words. Rejecting negatives is a deliberate fix — the old
-    // convertRadix2 path silently corrupted output for them.
-    const len = to.length;
-    const digits = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      const w = to[i]!;
-      if (w < 0 || w >= 32) throw new Error(`convertRadix2: invalid word=${w}`);
-      digits[i] = w;
-    }
-    return _words.decode(digits) as Uint8Array<ArrayBuffer>;
-  };
+  const { enc, dec } = BECH_TABLES;
+  const fromWords = (to: number[]): Uint8Array<ArrayBuffer> => bechFromWords(to, false);
   const fromWordsUnsafe = unsafeWrapper(fromWords);
 
   function encode<Prefix extends string>(
@@ -1191,18 +1179,30 @@ function genBech32(encoding: 'bech32' | 'bech32m'): Bech32 {
   ): `${Lowercase<Prefix>}1${string}` {
     astr('bech32.encode prefix', prefix);
     if (limit !== false) anumber(limit, 'limit');
-    if (isBytes(words)) words = u8ToNumArr(words);
-    anumArr('bech32.encode', words);
+    if (!isBytes(words) && !Array.isArray(words))
+      throw new TypeError('bech32.encode: array of numbers expected');
     const plen = prefix.length;
     if (plen === 0) throw new TypeError(`Invalid prefix length ${plen}`);
+    const wlen = words.length;
     // Total output is hrp + `1` separator + payload words + 6 checksum chars.
-    const actualLength = plen + 7 + words.length;
+    const actualLength = plen + 7 + wlen;
     if (limit !== false && actualLength > limit)
       throw new TypeError(`Length ${actualLength} exceeds limit ${limit}`);
-    assertBech32Printable('bech32.encode prefix', prefix);
-    const lowered = prefix.toLowerCase();
-    const sum = bechChecksum(lowered, words, ENCODING_CONST);
-    return `${lowered}1${BECH_ALPHABET.encode(wordsToU8(words))}${sum}` as `${Lowercase<Prefix>}1${string}`;
+    const out = new Uint8Array(actualLength);
+    let chk = bechPrefix(prefix, plen, 'bech32.encode prefix', out) & 0x3fffffff;
+    out[plen] = 0x31; // '1'
+    let pos = plen + 1;
+    for (let i = 0; i < wlen; i++) {
+      const w = words[i]!;
+      if ((w | 0) !== w || (w & ~31) !== 0)
+        throwInvalidWord(w, 'bech32.encode', 'alphabet.encode: invalid digit ');
+      chk = polymodStep(chk) ^ w;
+      out[pos++] = enc[w]!;
+    }
+    for (let i = 0; i < 6; i++) chk = polymodStep(chk);
+    chk ^= ENCODING_CONST;
+    for (let i = 0; i < 6; i++) out[pos++] = enc[(chk >>> (5 * (5 - i))) & 31]!;
+    return charcodesToString(out) as `${Lowercase<Prefix>}1${string}`;
   }
 
   function decode<Prefix extends string>(
@@ -1217,26 +1217,35 @@ function genBech32(encoding: 'bech32' | 'bech32m'): Bech32 {
     // Minimum length is 1-char hrp + `1` separator + 6-char checksum.
     if (slen < 8 || (limit !== false && slen > limit))
       throw new TypeError(`invalid string length ${slen}, expected (8..${limit})`);
-    // don't allow mixed case
-    const lowered = str.toLowerCase();
-    if (str !== lowered) {
-      // Case folding is the only way a non-ASCII input can become valid: unchanged
-      // characters are rejected by the prefix and alphabet checks below.
-      if (!BECH_UPPERCASE_PRINTABLE.test(str)) {
-        assertBech32Printable('bech32.decode input', str);
-        throw new Error(`mixed-case string not allowed`);
-      }
+    const sepIndex = str.lastIndexOf('1');
+    if (sepIndex <= 0) throw new Error(`invalid separator "1"`);
+    const dataStart = sepIndex + 1;
+    const dataLen = slen - dataStart;
+    if (dataLen < 6) throw new Error('invalid data length');
+    const pref = bechPrefix(str, sepIndex, 'bech32.decode input');
+    let chk = pref & 0x3fffffff;
+    let flags = (pref >>> 25) & 0x60;
+    const payloadEnd = slen - 6;
+    const words = new Array<number>(dataLen - 6);
+    for (let i = dataStart; i < slen; i++) {
+      const c = str.charCodeAt(i);
+      const v = dec[c & 0x7f]!;
+      flags |= v | (c & ~0x7f);
+      const w = v & 31;
+      if (i < payloadEnd) words[i - dataStart] = w;
+      chk = polymodStep(chk) ^ w;
     }
-    const sepIndex = lowered.lastIndexOf('1');
-    if (sepIndex === 0 || sepIndex === -1) throw new Error(`invalid separator "1"`);
-    const prefix = lowered.slice(0, sepIndex);
-    const data = lowered.slice(sepIndex + 1);
-    if (data.length < 6) throw new Error('invalid data length');
-    const digits = BECH_ALPHABET.decode(data);
-    const words = u8ToNumArr(digits, digits.length - 6);
-    const sum = bechChecksum(prefix, words, ENCODING_CONST);
-    if (!data.endsWith(sum)) throw new Error(`Invalid checksum in ${str}`);
-    return { prefix, words };
+    if (flags & ~0x7f) {
+      for (let i = dataStart; i < slen; i++) {
+        const c = str.charCodeAt(i);
+        if (c < 33 || c > 126) throw new Error('bech32.decode input: printable ASCII expected');
+      }
+      throwUnknownLetter(str, dataStart, slen, dec, BECH_STR);
+    }
+    if ((flags & 0x60) === 0x60) throw new Error(`mixed-case string not allowed`);
+    if (chk !== ENCODING_CONST) throw new Error(`Invalid checksum in ${str}`);
+    const p = str.slice(0, sepIndex);
+    return { prefix: flags & 0x40 ? p.toLowerCase() : p, words };
   }
 
   const decodeUnsafe = unsafeWrapper(decode);
@@ -1246,13 +1255,13 @@ function genBech32(encoding: 'bech32' | 'bech32m'): Bech32 {
     return {
       prefix,
       words,
-      bytes: fromWords(words),
-    } as Bech32DecodedWithArray;
+      bytes: bechFromWords(words, true),
+    };
   }
 
   function encodeFromBytes(prefix: string, bytes: Uint8Array) {
     // Keep the convenience wrapper on encode()'s default 90-char cap; custom limits should call encode(prefix, toWords(bytes), limit).
-    return encode(prefix, toWords(bytes));
+    return encode(prefix, bechToWords(bytes));
   }
 
   return {
@@ -1263,7 +1272,7 @@ function genBech32(encoding: 'bech32' | 'bech32m'): Bech32 {
     decodeUnsafe,
     fromWords,
     fromWordsUnsafe,
-    toWords,
+    toWords: bechToWords,
   };
 }
 
@@ -1466,20 +1475,17 @@ export const utf8: BytesCoder = /* @__PURE__ */ freeze(() => {
 });
 
 /** Lowercase hex with case-insensitive decoding. Pure JS version. */
-const hexFallback: BytesCoder = /* @__PURE__ */ freeze(() =>
-  bytesChain(
-    radix2(4),
-    // Case-insensitive decode via table aliases instead of a toLowerCase pass.
-    alphabet('0123456789abcdef', { A: 'a', B: 'b', C: 'c', D: 'd', E: 'e', F: 'f' }),
-    normalize((s: string) => {
-      // astr first: same non-string message as the native path, and no `s.length`
-      // access on null / undefined while building the error.
+const hexFallback: BytesCoder = /* @__PURE__ */ freeze(() => {
+  const coder = genRadix2(4, '0123456789abcdef', false, undefined, true);
+  return {
+    encode: coder.encode,
+    decode(s: string) {
       astr('hex', s);
       if (s.length % 2 !== 0) throw new TypeError(`hex.decode: odd-length string (${s.length})`);
-      return s;
-    })
-  )
-);
+      return coder.decode(s);
+    },
+  };
+});
 
 // Keep internal parity probes behind a test-only export.
 export const __TESTS: {
