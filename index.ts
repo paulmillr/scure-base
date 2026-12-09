@@ -217,6 +217,20 @@ function chain<T extends Chain & AsChain<T>>(...args: T): Coder<Input<First<T>>,
   return { encode, decode };
 }
 
+// Every byte chain starts with an allocating link (radix2 / radixBaseN / checksum), so decode
+// returns fresh ArrayBuffer-backed bytes even though Coder<F, T> can't express broad-in / narrow-out.
+function bytesChain<
+  T extends Chain &
+    AsChain<T> &
+    [Coder<Uint8Array, any>, ...unknown[]] &
+    [...unknown[], Coder<any, string>],
+>(...args: T): BytesCoder {
+  // The constraint above checks the bytes -> string shape; widening here only adds the
+  // fresh-output guarantee for decode() that the single-parameter Coder<F, T> can't carry.
+  const res: Coder<any, any> = chain(...args);
+  return res;
+}
+
 function normalize<T>(fn: (val: T) => T): Coder<T, T> {
   afn(fn);
   return { encode: (from: T) => from, decode: (to: T) => fn(to) };
@@ -489,8 +503,8 @@ function checksum(len: number, fn: BytesFn): Coder<Uint8Array, Uint8Array> {
  * // => '12AB'
  * ```
  */
-export const base16: BytesCoder = /* @__PURE__ */ freeze(
-  () => chain(radix2(4), alphabet('0123456789ABCDEF')) as BytesCoder
+export const base16: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(radix2(4), alphabet('0123456789ABCDEF'))
 );
 
 /**
@@ -507,8 +521,8 @@ export const base16: BytesCoder = /* @__PURE__ */ freeze(
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base32: BytesCoder = /* @__PURE__ */ freeze(
-  () => chain(radix2(5), alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'), padding(5)) as BytesCoder
+export const base32: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(radix2(5), alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'), padding(5))
 );
 
 /**
@@ -524,8 +538,8 @@ export const base32: BytesCoder = /* @__PURE__ */ freeze(
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base32nopad: BytesCoder = /* @__PURE__ */ freeze(
-  () => chain(radix2(5), alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567')) as BytesCoder
+export const base32nopad: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(radix2(5), alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'))
 );
 /**
  * base32 encoding from RFC 4648. Padded. Compared to ordinary `base32`, slightly different alphabet.
@@ -539,8 +553,8 @@ export const base32nopad: BytesCoder = /* @__PURE__ */ freeze(
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base32hex: BytesCoder = /* @__PURE__ */ freeze(
-  () => chain(radix2(5), alphabet('0123456789ABCDEFGHIJKLMNOPQRSTUV'), padding(5)) as BytesCoder
+export const base32hex: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(radix2(5), alphabet('0123456789ABCDEFGHIJKLMNOPQRSTUV'), padding(5))
 );
 
 /**
@@ -555,8 +569,8 @@ export const base32hex: BytesCoder = /* @__PURE__ */ freeze(
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base32hexnopad: BytesCoder = /* @__PURE__ */ freeze(
-  () => chain(radix2(5), alphabet('0123456789ABCDEFGHIJKLMNOPQRSTUV')) as BytesCoder
+export const base32hexnopad: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(radix2(5), alphabet('0123456789ABCDEFGHIJKLMNOPQRSTUV'))
 );
 const BASE32_CROCKFORD_ASCII = /^[\x00-\x7f]*$/;
 /**
@@ -570,19 +584,18 @@ const BASE32_CROCKFORD_ASCII = /^[\x00-\x7f]*$/;
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base32crockford: BytesCoder = /* @__PURE__ */ freeze(
-  () =>
-    chain(
-      radix2(5),
-      alphabet('0123456789ABCDEFGHJKMNPQRSTVWXYZ'),
-      normalize((s: string) => {
-        astr('base32crockford.decode', s);
-        const upper = s.toUpperCase();
-        if (s !== upper && !BASE32_CROCKFORD_ASCII.test(s))
-          throw new Error('base32crockford.decode: ASCII expected');
-        return upper.replace(/O/g, '0').replace(/[IL]/g, '1');
-      })
-    ) as BytesCoder
+export const base32crockford: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(
+    radix2(5),
+    alphabet('0123456789ABCDEFGHJKMNPQRSTVWXYZ'),
+    normalize((s: string) => {
+      astr('base32crockford.decode', s);
+      const upper = s.toUpperCase();
+      if (s !== upper && !BASE32_CROCKFORD_ASCII.test(s))
+        throw new Error('base32crockford.decode: ASCII expected');
+      return upper.replace(/O/g, '0').replace(/[IL]/g, '1');
+    })
+  )
 );
 
 // Built-in base64 conversion https://caniuse.com/mdn-javascript_builtins_uint8array_frombase64
@@ -608,23 +621,21 @@ const decodeBase64Builtin = (s: string, isUrl: boolean) => {
 };
 
 /** base64 from RFC 4648. Padded. Pure JS version */
-const base64Fallback: BytesCoder = /* @__PURE__ */ freeze(
-  () =>
-    chain(
-      radix2(6),
-      alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'),
-      padding(6)
-    ) as BytesCoder
+const base64Fallback: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(
+    radix2(6),
+    alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'),
+    padding(6)
+  )
 );
 
 /** base64url from RFC 4648. Padded. Pure JS version */
-const base64urlFallback: BytesCoder = /* @__PURE__ */ freeze(
-  () =>
-    chain(
-      radix2(6),
-      alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'),
-      padding(6)
-    ) as BytesCoder
+const base64urlFallback: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(
+    radix2(6),
+    alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'),
+    padding(6)
+  )
 );
 
 /**
@@ -655,12 +666,11 @@ export const base64: BytesCoder = /* @__PURE__ */ freeze(() => hasBase64Builtin 
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base64nopad: BytesCoder = /* @__PURE__ */ freeze(
-  () =>
-    chain(
-      radix2(6),
-      alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/')
-    ) as BytesCoder
+export const base64nopad: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(
+    radix2(6),
+    alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/')
+  )
 );
 
 /**
@@ -692,12 +702,11 @@ export const base64url: BytesCoder = /* @__PURE__ */ freeze(() => hasBase64Built
  * // => Uint8Array.from([0x12, 0xab])
  * ```
  */
-export const base64urlnopad: BytesCoder = /* @__PURE__ */ freeze(
-  () =>
-    chain(
-      radix2(6),
-      alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_')
-    ) as BytesCoder
+export const base64urlnopad: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(
+    radix2(6),
+    alphabet('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_')
+  )
 );
 
 // baseN radix code (base58, base36)
@@ -962,10 +971,10 @@ export const createBase58check = (sha256: HashFn): BytesCoder => {
   // Validate the hash function at construction time so wrong inputs fail before returning a coder.
   afn(sha256);
   const _sha256 = sha256 as BytesFn;
-  return chain(
+  return bytesChain(
     checksum(4, (data: Uint8Array) => _sha256(_sha256(data))),
     base58
-  ) as BytesCoder;
+  );
 };
 
 /**
@@ -1453,20 +1462,19 @@ export const utf8: BytesCoder = /* @__PURE__ */ freeze(() => {
 });
 
 /** Lowercase hex with case-insensitive decoding. Pure JS version. */
-const hexFallback: BytesCoder = /* @__PURE__ */ freeze(
-  () =>
-    chain(
-      radix2(4),
-      // Case-insensitive decode via table aliases instead of a toLowerCase pass.
-      alphabet('0123456789abcdef', { A: 'a', B: 'b', C: 'c', D: 'd', E: 'e', F: 'f' }),
-      normalize((s: string) => {
-        // astr first: same non-string message as the native path, and no `s.length`
-        // access on null / undefined while building the error.
-        astr('hex', s);
-        if (s.length % 2 !== 0) throw new TypeError(`hex.decode: odd-length string (${s.length})`);
-        return s;
-      })
-    ) as BytesCoder
+const hexFallback: BytesCoder = /* @__PURE__ */ freeze(() =>
+  bytesChain(
+    radix2(4),
+    // Case-insensitive decode via table aliases instead of a toLowerCase pass.
+    alphabet('0123456789abcdef', { A: 'a', B: 'b', C: 'c', D: 'd', E: 'e', F: 'f' }),
+    normalize((s: string) => {
+      // astr first: same non-string message as the native path, and no `s.length`
+      // access on null / undefined while building the error.
+      astr('hex', s);
+      if (s.length % 2 !== 0) throw new TypeError(`hex.decode: odd-length string (${s.length})`);
+      return s;
+    })
+  )
 );
 
 // Keep internal parity probes behind a test-only export.
