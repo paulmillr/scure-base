@@ -1,5 +1,9 @@
 # Changelog for scure-base
 
+## 2.5.1 (2026-12-09)
+
+- Fix type issue in 2.5.0
+
 ## 2.5.0 (2026-12-09)
 
 - Massively simplify types. **Requires typescript 5.7+.** All input and return types
