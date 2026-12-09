@@ -1,5 +1,10 @@
 # Changelog for scure-base
 
+## 2.5.0 (2026-12-09)
+
+- Massively simplify types. **Requires typescript 5.7+.** All input and return types
+  have dropped temporary TArg / TRet wrappers, which ensured work on older typescript 5.6.
+
 ## 2.4.0 (2026-08-28)
 
 - Added `base36` coder (lowercase alphanumeric, multibase `k` payload as used by IPFS/IPNS addresses)
