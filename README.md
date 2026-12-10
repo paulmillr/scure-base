@@ -196,8 +196,9 @@ of 7-bit ASCII.
 
 `hex`, `base64` and `base64url` transparently use native
 `Uint8Array.fromHex` / `fromBase64` builtins when the runtime provides them,
-falling back to the pure-JS implementation otherwise. Validation behavior is
-identical on both paths.
+falling back to the pure-JS implementation otherwise. Base64 also probes for the
+incomplete-chunk bug in affected JSC versions and falls back if detected.
+Validation behavior is identical on both paths.
 
 ### Strict decoding
 

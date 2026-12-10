@@ -2,6 +2,7 @@ import { should } from '@paulmillr/jsbt/test.js';
 
 import './base36.test.ts';
 import './base58.test.ts';
+import './base64-env.test.ts';
 import './bases.test.ts';
 import './bech32.test.ts';
 import './bip173.test.ts';
